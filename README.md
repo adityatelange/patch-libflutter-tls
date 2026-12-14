@@ -38,17 +38,11 @@ Also, the upstream Frida script is not compatible with Frida 17.x, so I decided 
 
    The script searches the APK for every `libflutter.so` (across all ABIs such as `arm64-v8a`, `armeabi-v7a`, `x86_64`, etc.), finds `ssl_verify_peer_cert` in each one, patches it, and writes an updated APK.
 
-   Useful extras:
+   Useful extra:
 
    ```sh
    # Show what would be patched (address, evidence) without writing anything
    python3 patch_libflutter_tls.py --dry-run -v com.app.apk
-
-   # Ignore auto-detection and use the built-in byte patterns (legacy behaviour)
-   python3 patch_libflutter_tls.py --pattern-only com.app.apk
-
-   # Both: auto-detected target + built-in patterns
-   python3 patch_libflutter_tls.py --also-patterns com.app.apk
    ```
 
 2. (Optional but recommended) Patch `network-security-config` to trust user-installed certificates.
@@ -67,9 +61,8 @@ Also, the upstream Frida script is not compatible with Frida 17.x, so I decided 
 
 ## How the target is found (no per-version patterns)
 
-Earlier versions shipped a hardcoded byte pattern per ABI, which broke every
-time Flutter upgraded its bundled BoringSSL. The script now locates
-`ssl_verify_peer_cert` semantically, straight from the binary:
+The script locates `ssl_verify_peer_cert` semantically, straight from the
+binary, with no hardcoded byte patterns:
 
 1. **Reason codes are read from the build itself.** BoringSSL keeps its reason
    strings in a sorted table (`kOpenSSLReasonValues`, packed as
@@ -93,17 +86,16 @@ time Flutter upgraded its bundled BoringSSL. The script now locates
    stub, and the candidate must be unique and look like a real function entry.
 
 If any step is inconclusive (no unwind tables, no unique candidate, reason
-table stripped, Capstone missing…), the script says why and falls back to the
-built-in byte-pattern table. `--dry-run -v` prints the address and the evidence
-that was used, which is usually what you want to eyeball first.
+table stripped, Capstone missing…), the script says why and refuses to patch.
+`--dry-run -v` prints the address and the evidence that was used, which is
+usually what you want to eyeball first.
 
 ## Options
 
 ```sh
 $ python3 patch_libflutter_tls.py -h
-usage: patch_libflutter_tls.py [-h] [--pattern-only] [--also-patterns]
-                               [--dry-run] [--force-arch {arm,arm64,x64,x86}]
-                               [-v]
+usage: patch_libflutter_tls.py [-h] [--dry-run]
+                               [--force-arch {arm,arm64,x64,x86}] [-v]
                                apk_path
 
 Patch APK files to disable Flutter TLS verification.
@@ -113,9 +105,6 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --pattern-only        skip automatic detection and use the built-in byte patterns
-  --also-patterns       apply the built-in byte patterns in addition to the
-                        auto-detected target
   --dry-run             analyse the APK and report what would be patched, write nothing
   --force-arch {arm,arm64,x64,x86}
                         ignore the ELF machine field and use this architecture

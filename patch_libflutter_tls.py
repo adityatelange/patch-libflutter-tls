@@ -7,13 +7,11 @@ GitHub: https://github.com/adityatelange/patch-flutter-tls
 Usage:
   python3 patch_libflutter_tls.py app.apk
   python3 patch_libflutter_tls.py --dry-run -v app.apk
-  python3 patch_libflutter_tls.py --pattern-only app.apk
 
-Why there is no longer one pattern per engine version
------------------------------------------------------
-This tool used to ship hardcoded byte patterns per ABI and engine release,
-which broke on every Flutter upgrade.  The target is now located *semantically*,
-the same way a reverse engineer would find it:
+How the target is located
+-------------------------
+The target is located *semantically*, the same way a reverse engineer would
+find it:
 
  1. BoringSSL stores its error reasons in a sorted table
     (``kOpenSSLReasonValues``: ``lib << 26 | key << 15 | offset``) pointing into
@@ -39,14 +37,12 @@ the same way a reverse engineer would find it:
  4. Its entry is overwritten with a "return ssl_verify_ok" stub.
 
 The candidate must be unambiguous and must look like a real function entry; if
-anything is unclear the script says so and falls back to the static pattern
-table (``--pattern-only`` forces that legacy behaviour).
+anything is unclear the script says so and refuses to patch.
 
 Notes:
- - Supports x86 (i386) and x86_64 without additional dependencies.
- - For ARM/ARM64 payload assembly the script tries to use Keystone (keystone-engine).
+ - For ARM/ARM64 payload assembly the script requires Keystone (keystone-engine).
    Install with: pip install keystone-engine
- - Auto-detection needs Capstone (capstone).  Without it the static patterns are used.
+ - Detection requires Capstone (capstone).
  - It patches every libflutter.so file inside the APK and writes a new APK.
 """
 
@@ -57,8 +53,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-# Capstone is only needed for automatic target detection.  Its absence is not
-# fatal: the static pattern table below still works.
+# Capstone is required for automatic target detection.
 try:
     from capstone import (
         Cs,
@@ -84,57 +79,7 @@ except Exception:
     KS = False
 
 
-# ---------------------------------------------------------------------------
-# Static pattern fallback
-# ---------------------------------------------------------------------------
-# Patterns taken from https://github.com/NVISOsecurity/disable-flutter-tls-verification
-# Each pattern is paired with the return value the patched stub should produce.
-# Most matches are ssl_verify_peer_cert (ssl_verify_result_t, 0 = ok), but one arm64
-# pattern matches ssl_crypto_x509_session_verify_cert_chain (bool, 1 = verified) instead,
-# so it needs retval=1.
-#
-# These are only used when automatic detection fails (or with --pattern-only).
-ANDROID_PATTERNS = {
-    "arm64": [
-        # ssl_verify_peer_cert, engine 3.13.x (Flutter 2026 / BoringSSL master era).
-        #   str x30, [sp, #-0x40]!     ; frame alloc / LR spill
-        #   bl  <save callee-saved>    ; outlined shrink-wrapped prologue, target varies -> wildcarded
-        #   ldr x19, [x0]              ; hs->ssl
-        #   mov x20, x0                ; hs
-        #   ldr x8,  [x19, #0x30]      ; ssl->s3
-        #   ldr x21, [x8, #0x1d0]      ; s3->established_session
-        #   cbz x21, <no prev session>
-        #   ldr x22, [x20, #0x838]     ; hs->new_session
-        ("FE 0F 1C F8 ?? ?? ?? 9? 13 00 40 F9 F4 03 00 AA 68 1A 40 F9 15 E9 40 F9 95 02 00 B4 96 1E 44 F9", 0),
-        ("F? 0F 1C F8 F? 5? 01 A9 F? 5? 02 A9 F? ?? 03 A9 ?? ?? ?? ?? 68 1A 40 F9", 0),
-        ("F? 43 01 D1 FE 67 01 A9 F8 5F 02 A9 F6 57 03 A9 F4 4F 04 A9 13 00 40 F9 F4 03 00 AA 68 1A 40 F9", 0),
-        ("FF 43 01 D1 FE 67 01 A9 ?? ?? 06 94 ?? 7? 06 94 68 1A 40 F9 15 15 41 F9 B5 00 00 B4 B6 4A 40 F9", 0),
-        ("FF ?3 01 D1 F? ?? 01 A9 ?? ?? ?? 94 ?? ?? ?? 52 48 00 00 39 1A 50 40 F9 DA 02 00 B4 48 03 40 F9", 1),
-    ],
-    "arm": [
-        # ssl_verify_peer_cert, engine 3.13.x (Thumb-2), same function as above:
-        #   push {r0-r10, lr}
-        #   ldr.w r8, [r0]        ; hs->ssl
-        #   mov   r10, r0         ; hs
-        #   ldr.w r0, [r8, #0x18] ; ssl->s3
-        #   ldr.w r6, [r0, #0x188]; s3->established_session
-        #   cbz   r6, <no prev session>
-        #   ldr.w r7, [r10, #0x748]; hs->new_session
-        #   ldrb  r5, [r6, #0x54] / ldrb r0, [r7, #0x54] / cmp r0, r5  (peer_cert_type)
-        ("2D E9 F? 4? D0 F8 00 80 8? 46 D8 F8 18 00 D0 F8 88 61 FE B1 DA F8 48 77 96 F8 54 51 97 F8 54 01 A8 42", 0),
-        ("2D E9 F? 4? D0 F8 00 80 81 46 D8 F8 18 00 D0 F8", 0),
-    ],
-    "x64": [
-        ("55 41 57 41 56 41 55 41 54 53 50 49 89 F? 4? 8B ?? 4? 8B 4? 30 4C 8B ?? ?? 0? 00 00 4D 85 ?? 74 1? 4D 8B", 0),
-        ("55 41 57 41 56 41 55 41 54 53 48 83 EC 18 49 89 FF 48 8B 1F 48 8B 43 30 4C 8B A0 28 02 00 00 4D 85 E4 74", 0),
-        ("55 41 57 41 56 41 55 41 54 53 48 83 EC 18 49 89 FE 4C 8B 27 49 8B 44 24 30 48 8B 98 D0 01 00 00 48 85 DB", 0),
-    ],
-    "x86": [
-        ("55 89 E5 53 57 56 83 E4 F0 83 EC 20 E8 00 00 00 00 5B 81 C3 2B 79 66 00 8B 7D 08 8B 17 8B 42 18 8B 80 88 01", 0),
-    ],
-}
-
-# Architecture mapping from ELF e_machine to our pattern keys
+# Architecture mapping from ELF e_machine to architecture keys
 EM_TO_ARCH = {
     3: "x86",        # EM_386
     62: "x64",       # EM_X86_64
@@ -872,62 +817,6 @@ class Locator(object):
                 "err_put_error": err_addr}
 
 
-# ---------------------------------------------------------------------------
-# Pattern parsing / matching (fallback table)
-# ---------------------------------------------------------------------------
-def parse_pattern(pattern_str):
-    """
-    Convert a pattern string like "F? 0F 1C F8" into (values, masks) arrays.
-    Each token is a byte represented by two hex nibbles, with '?' wildcard possible in either nibble.
-    Returns bytes objects: vals, masks
-    """
-    tokens = pattern_str.split()
-    vals = bytearray()
-    masks = bytearray()
-    for tok in tokens:
-        if len(tok) != 2:
-            raise ValueError("Unexpected token length in pattern: %r" % tok)
-        hi, lo = tok[0], tok[1]
-        if hi == '?':
-            mask_hi, val_hi = 0x0, 0x0
-        else:
-            mask_hi, val_hi = 0xF, int(hi, 16)
-        if lo == '?':
-            mask_lo, val_lo = 0x0, 0x0
-        else:
-            mask_lo, val_lo = 0xF, int(lo, 16)
-        masks.append((mask_hi << 4) | mask_lo)
-        vals.append((val_hi << 4) | val_lo)
-    return bytes(vals), bytes(masks)
-
-
-def find_all_matches(data, vals, masks):
-    """Masked byte-pattern search.  Returns a list of offsets."""
-    matches = []
-    plen = len(vals)
-    if plen == 0 or len(data) < plen:
-        return matches
-    mv = memoryview(data)
-    limit = len(data) - plen
-    full_first = masks[0] == 0xFF
-    first_val = vals[0]
-    i = 0
-    while i <= limit:
-        if full_first and mv[i] != first_val:
-            i += 1
-            continue
-        ok = True
-        for j in range(plen):
-            mask = masks[j]
-            if (mv[i + j] & mask) != (vals[j] & mask):
-                ok = False
-                break
-        if ok:
-            matches.append(i)
-        i += 1
-    return matches
-
-
 def read_elf_machine(data):
     """Return ELF e_machine value (None if not ELF)."""
     if len(data) < 20 or data[0:4] != b'\x7fELF':
@@ -1030,7 +919,7 @@ def patch_span(arch_key, func_start, func_end):
 
 
 def patch_data_bytes(data, force_arch=None, thumb=False, path=None,
-                     auto=True, verbose=False, also_patterns=False):
+                     verbose=False):
     """Patch a bytes object containing a libflutter.so ELF image.
 
     Returns (patched_bytes, stats).
@@ -1042,12 +931,12 @@ def patch_data_bytes(data, force_arch=None, thumb=False, path=None,
         print("    [*] Forcing arch key %s%s" % (arch_key, (" for %s" % path) if path else ""))
     else:
         if e_machine is None:
-            print("    [!] Input not recognized as ELF - defaulting to x64 patterns.")
+            print("    [!] Input not recognized as ELF - defaulting to x64.")
             arch_key = "x64"
         else:
             arch_key = EM_TO_ARCH.get(e_machine)
             if arch_key is None:
-                print("    [!] Unknown ELF machine %d; defaulting to x64 patterns." % e_machine)
+                print("    [!] Unknown ELF machine %d; defaulting to x64." % e_machine)
                 arch_key = "x64"
             else:
                 print("    [*] Detected architecture %s%s"
@@ -1059,55 +948,39 @@ def patch_data_bytes(data, force_arch=None, thumb=False, path=None,
     patched_ranges = []
     targets = []
 
-    if auto:
-        if not HAS_CAPSTONE:
-            print("    [!] Capstone not installed - automatic detection disabled "
-                  "(pip install capstone). Falling back to static patterns.")
-        else:
-            try:
-                result = Locator(data, arch_key, verbose=verbose).locate()
-            except Exception as e:
-                result = {"ok": False, "why": "locator error: %s" % e}
-            if result.get("ok"):
-                addr = result["addr"]
-                span = patch_span(arch_key, addr, result["func"][1])
-                print("    [+] ssl_verify_peer_cert located at 0x%X (score %d)" % (addr, result["score"]))
-                names = []
-                for name in ("CERTIFICATE_VERIFY_FAILED", "OCSP_CB_ERROR", "SERVER_CERT_CHANGED"):
-                    code = result["codes"].get(name)
-                    if code is not None and code in result["reasons"]:
-                        names.append("%s (%d)" % (name, code))
-                if names:
-                    print("        errors raised: %s" % ", ".join(names))
-                if not result.get("strong"):
-                    print("        note: reason codes unavailable, matched on __FILE__ + call shape")
-                for s in result["sites"][:6]:
-                    print("        call site 0x%X: reason=%s line=%s %s"
-                          % (s["addr"], s["reason"], s["line"],
-                             s["file"] or "<outlined __FILE__ helper>"))
-                targets.append((addr, RETVAL_OK, span))
-                stats["mode"] = "auto"
-                stats["target"] = addr
-            else:
-                print("    [!] Automatic detection failed: %s" % result.get("why"))
-                for cand in result.get("candidates", [])[:3]:
-                    print("        candidate 0x%X (score %d)" % (cand[1][0], cand[0]))
+    if not HAS_CAPSTONE:
+        print("    [!] Capstone not installed - automatic detection requires it "
+              "(pip install capstone).")
+        return bytes(patched), stats
 
-    if not targets or also_patterns:
-        for pat, retval in ANDROID_PATTERNS.get(arch_key) or []:
-            vals, masks = parse_pattern(pat)
-            matches = find_all_matches(data, vals, masks)
-            if not matches:
-                continue
-            print("    [+] Pattern matched (%d hits) for pattern: %s" % (len(matches), pat))
-            for off in matches:
-                stats["matches"] += 1
-                if stats["mode"] is None:
-                    stats["mode"] = "pattern"
-                    stats["target"] = off
-                targets.append((off, retval, len(vals)))
-        if stats["mode"] is None:
-            print("    [-] No patterns matched")
+    try:
+        result = Locator(data, arch_key, verbose=verbose).locate()
+    except Exception as e:
+        result = {"ok": False, "why": "locator error: %s" % e}
+    if result.get("ok"):
+        addr = result["addr"]
+        span = patch_span(arch_key, addr, result["func"][1])
+        print("    [+] ssl_verify_peer_cert located at 0x%X (score %d)" % (addr, result["score"]))
+        names = []
+        for name in ("CERTIFICATE_VERIFY_FAILED", "OCSP_CB_ERROR", "SERVER_CERT_CHANGED"):
+            code = result["codes"].get(name)
+            if code is not None and code in result["reasons"]:
+                names.append("%s (%d)" % (name, code))
+        if names:
+            print("        errors raised: %s" % ", ".join(names))
+        if not result.get("strong"):
+            print("        note: reason codes unavailable, matched on __FILE__ + call shape")
+        for s in result["sites"][:6]:
+            print("        call site 0x%X: reason=%s line=%s %s"
+                  % (s["addr"], s["reason"], s["line"],
+                     s["file"] or "<outlined __FILE__ helper>"))
+        targets.append((addr, RETVAL_OK, span))
+        stats["mode"] = "auto"
+        stats["target"] = addr
+    else:
+        print("    [!] Automatic detection failed: %s" % result.get("why"))
+        for cand in result.get("candidates", [])[:3]:
+            print("        candidate 0x%X (score %d)" % (cand[1][0], cand[0]))
 
     stats["patches"] = apply_patches(patched, patched_ranges, targets, arch_key, thumb=is_thumb)
     return bytes(patched), stats
@@ -1128,9 +1001,7 @@ def patch_apk(input_path, output_path, **kwargs):
                 print("  [*] Found libflutter.so in APK at %s" % zi.filename)
                 data, stats = patch_data_bytes(
                     data, path=zi.filename,
-                    auto=kwargs.get("auto", True),
-                    verbose=kwargs.get("verbose", False),
-                    also_patterns=kwargs.get("also_patterns", False))
+                    verbose=kwargs.get("verbose", False))
                 if stats["patches"]:
                     patched_libs += 1
                 else:
@@ -1164,15 +1035,11 @@ def main():
     ap = argparse.ArgumentParser(
         description="Patch APK files to disable Flutter TLS verification.",
         epilog="The target function is located automatically from the binary's own "
-               "BoringSSL error tables; the built-in byte patterns are only a fallback.")
+               "BoringSSL error tables.")
     ap.add_argument("apk_path", help="Input APK file path")
-    ap.add_argument("--pattern-only", action="store_true",
-                    help="skip automatic detection and use the built-in byte patterns")
-    ap.add_argument("--also-patterns", action="store_true",
-                    help="apply the built-in byte patterns in addition to the auto-detected target")
     ap.add_argument("--dry-run", action="store_true",
                     help="analyse the APK and report what would be patched, write nothing")
-    ap.add_argument("--force-arch", choices=sorted(ANDROID_PATTERNS.keys()),
+    ap.add_argument("--force-arch", choices=sorted(EM_TO_ARCH.values()),
                     help="ignore the ELF machine field and use this architecture")
     ap.add_argument("-v", "--verbose", action="store_true", help="verbose analysis output")
     args = ap.parse_args()
@@ -1190,8 +1057,6 @@ def main():
     try:
         libs, patched, total = patch_apk(
             inp, out,
-            auto=not args.pattern_only,
-            also_patterns=args.also_patterns,
             verbose=args.verbose,
             dry_run=args.dry_run)
         if not libs:
