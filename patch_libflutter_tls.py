@@ -972,7 +972,7 @@ def patch_data_bytes(data, force_arch=None, thumb=False, path=None,
             if code is not None and code in result["reasons"]:
                 names.append("%s (%d)" % (name, code))
         if names:
-            print("        errors raised: %s" % ", ".join(names))
+            print("        BoringSSL reasons referenced: %s" % ", ".join(names))
         if not result.get("strong"):
             print("        note: reason codes unavailable, matched on __FILE__ + call shape")
         for s in result["sites"][:6]:
