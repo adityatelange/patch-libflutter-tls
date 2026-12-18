@@ -47,9 +47,11 @@ Notes:
 """
 
 import argparse
+import os
 import re
 import struct
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -1024,9 +1026,22 @@ def patch_apk(input_path, output_path, **kwargs):
     if apk_libs == 0 or patched_libs == 0:
         return apk_libs, patched_libs, total_patches
 
-    with zipfile.ZipFile(output_path, 'w') as zout:
-        for zi, data in entries:
-            zout.writestr(clone_zip_info(zi), data)
+    # Write to a temporary file first so an interrupted patch never leaves a
+    # truncated/corrupt output APK behind.
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=output_path.name + ".", suffix=".tmp", dir=str(output_path.parent))
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_path, 'w') as zout:
+            for zi, data in entries:
+                zout.writestr(clone_zip_info(zi), data)
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
     print("[+] Patched %d/%d libflutter.so files in APK." % (patched_libs, apk_libs))
     return apk_libs, patched_libs, total_patches
@@ -1075,6 +1090,9 @@ def main():
             sys.exit(3)
         if not args.dry_run:
             print("[+] Wrote patched APK to:", str(out))
+    except KeyboardInterrupt:
+        print("\n[!] Interrupted.")
+        sys.exit(130)
     except Exception as e:
         print("[!] Error:", e)
         if args.verbose:
