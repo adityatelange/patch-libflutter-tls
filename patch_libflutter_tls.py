@@ -880,7 +880,7 @@ def arch_nop_bytes(arch_key, thumb=False):
 
 
 def apply_patches(patched, patched_ranges, targets, arch_key, thumb=False):
-    """Patch (offset, retval, span) targets, NOP-padding each stub.
+    """Patch (file_offset, retval, span) targets, NOP-padding each stub.
 
     Returns the number of patches applied.  Overlapping targets are skipped.
     """
@@ -953,13 +953,18 @@ def patch_data_bytes(data, force_arch=None, thumb=False, path=None,
               "(pip install capstone).")
         return bytes(patched), stats
 
+    locator = None
     try:
-        result = Locator(data, arch_key, verbose=verbose).locate()
+        locator = Locator(data, arch_key, verbose=verbose)
+        result = locator.locate()
     except Exception as e:
         result = {"ok": False, "why": "locator error: %s" % e}
     if result.get("ok"):
         addr = result["addr"]
         span = patch_span(arch_key, addr, result["func"][1])
+        # `addr` is a virtual address from the disassembly, but patches are
+        # applied to the raw file bytes, so translate it to a file offset.
+        file_off = locator.elf.vaddr_to_offset(addr)
         print("    [+] ssl_verify_peer_cert located at 0x%X (score %d)" % (addr, result["score"]))
         names = []
         for name in ("CERTIFICATE_VERIFY_FAILED", "OCSP_CB_ERROR", "SERVER_CERT_CHANGED"):
@@ -974,9 +979,12 @@ def patch_data_bytes(data, force_arch=None, thumb=False, path=None,
             print("        call site 0x%X: reason=%s line=%s %s"
                   % (s["addr"], s["reason"], s["line"],
                      s["file"] or "<outlined __FILE__ helper>"))
-        targets.append((addr, RETVAL_OK, span))
-        stats["mode"] = "auto"
-        stats["target"] = addr
+        if file_off is None:
+            print("    [!] Cannot map target VMA 0x%X to a file offset." % addr)
+        else:
+            targets.append((file_off, RETVAL_OK, span))
+            stats["mode"] = "auto"
+            stats["target"] = addr
     else:
         print("    [!] Automatic detection failed: %s" % result.get("why"))
         for cand in result.get("candidates", [])[:3]:
