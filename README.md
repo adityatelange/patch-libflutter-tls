@@ -21,8 +21,8 @@ Also, the upstream Frida script is not compatible with Frida 17.x, so I decided 
 ## Requirements
 
 - Python 3.8+
-- [Capstone](https://www.capstone-engine.org/) (`capstone>=5.0`) — required for disassembly-based target detection.
-- [Keystone](https://www.keystone-engine.org/) (`keystone-engine>=0.9.2`) — required to assemble ARM/ARM64 return stubs.
+- [Capstone](https://github.com/capstone-engine/capstone) (`capstone>=5.0`) — required for disassembly-based target detection.
+- [Keystone](https://github.com/keystone-engine/keystone) (`keystone-engine>=0.9.2`) — required to assemble ARM/ARM64 return stubs.
 
 Both dependencies are declared in `pyproject.toml` and are installed automatically by `uv tool install` or when running from a clone with `uv run`.
 
